@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>أكاديمية حيل الحساب الذهني</title>
+  <link rel="manifest" href="./manifest.json" />
+  <meta name="theme-color" content="#0f172a" />
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --bad:#ef4444; --warn:#f59e0b; }
+    * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); display:flex; flex-direction:column; min-height:100vh; }
+    header { display:flex; justify-content:space-between; align-items:center; padding:12px 16px; background:var(--card); border-bottom:1px solid #334155; }
+    .badge { background:#0f172a; padding:6px 10px; border-radius:10px; font-size:13px; color:var(--accent); }
+    main { flex:1; display:flex; flex-direction:column; gap:10px; padding:12px; max-width:920px; width:100%; margin:0 auto; }
+    .problem-box { background:var(--card); border-radius:16px; padding:16px; text-align:center; border:1px solid #334155; }
+    .problem { font-size:40px; font-weight:800; letter-spacing:2px; }
+    .meta { display:flex; justify-content:center; flex-wrap:wrap; gap:14px; margin-top:8px; color:var(--muted); font-size:14px; }
+    .canvas-wrap { position:relative; flex:1; min-height:280px; background:#0b1220; border:2px dashed #475569; border-radius:18px; overflow:hidden; touch-action:none; }
+    canvas { width:100%; height:100%; display:block; }
+    .bar { height:5px; background:#334155; border-radius:999px; overflow:hidden; }
+    .bar > div { height:100%; width:0%; background:var(--accent); transition:width 80ms linear; }
+    .controls { display:flex; gap:8px; flex-wrap:wrap; }
+    button { flex:1; min-width:105px; padding:11px 12px; border:0; border-radius:12px; font-size:14px; font-weight:700; cursor:pointer; background:var(--card); color:var(--text); border:1px solid #475569; }
+    button.primary { background:var(--accent); color:#0f172a; border:0; }
+    .keypad { display:grid; grid-template-columns:repeat(6, 1fr); gap:6px; }
+    .keypad button { min-width:0; padding:10px 6px; font-size:15px; background:#0f172a; }
+    .status { text-align:center; font-size:15px; font-weight:700; min-height:24px; }
+    .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>أكاديمية حيل الحساب الذهني</strong>
+    <div style="display:flex;gap:8px;">
+      <span class="badge" id="streak">السلسلة: 0</span>
+      <span class="badge" id="netTime">الزمن الصافي: 0.00s</span>
+    </div>
+  </header>
+  <main>
+    <div class="problem-box">
+      <div class="problem" id="problemText">12 × 11</div>
+      <div class="meta">
+        <span id="modeLabel">حيلة ×11</span>
+        <span id="guessLabel">القراءة: -</span>
+        <span id="typedLabel">الإدخال: -</span>
+      </div>
+    </div>
+    <div class="bar"><div id="autoBar"></div></div>
+    <div class="canvas-wrap">
+      <canvas id="pad"></canvas>
+    </div>
+    <div class="keypad" id="keypad"></div>
+    <div class="status" id="statusMsg">اكتب الناتج بالقلم — التحقق التلقائي بعد 1.1 ثانية من رفع القلم</div>
+    <div class="controls">
+      <button id="undoBtn">تراجع (Undo)</button>
+      <button id="clearBtn">مسح</button>
+      <button id="hintBtn">تلميح</button>
+      <button class="primary" id="nextBtn">سؤال جديد</button>
+    </div>
+  </main>
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
+    }
+
+    const canvas = document.getElementById("pad");
+    const ctx = canvas.getContext("2d");
+    const autoBar = document.getElementById("autoBar");
+    let drawing = false, strokes = [], currentStroke = [];
+    let problemStart = 0, lastLiftTime = 0, netSolveMs = 0, autoTimer = null, barRaf = null;
+    let currentAns = 0, streak = 0, typedDigits = "";
+
+    // Build synthetic 16x16 digit templates for offline OCR fallback
+    const templates = (() => {
+      const off = document.createElement("canvas");
+      off.width = 16; off.height = 16;
+      const octx = off.getContext("2d");
+      const bank = {};
+      const fonts = ["700 14px sans-serif", "800 13px Arial", "700 13px monospace"];
+      for (let d = 0; d <= 9; d++) {
+        bank[d] = [];
+        for (const f of fonts) {
+          octx.fillStyle = "#000"; octx.fillRect(0, 0, 16, 16);
+          octx.fillStyle = "#fff"; octx.font = f; octx.textAlign = "center"; octx.textBaseline = "middle";
+          octx.fillText(String(d), 8, 8.8);
+          const data = octx.getImageData(0, 0, 16, 16).data;
+          const vec = new Float32Array(256);
+          for (let i = 0; i < 256; i++) vec[i] = data[i * 4] / 255;
+          bank[d].push(vec);
+        }
+      }
+      return bank;
+    })();
+
+    function resizeCanvas() {
+      const rect = canvas.parentElement.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 10;
+      redraw();
+    }
+
+    function redraw() {
+      const dpr = window.devicePixelRatio || 1;
+      ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+      for (const s of strokes) {
+        if (!s.length) continue;
+        ctx.beginPath(); ctx.moveTo(s[0].x, s[0].y);
+        for (let i = 1; i < s.length; i++) ctx.lineTo(s[i].x, s[i].y);
+        ctx.stroke();
+      }
+    }
+
+    function getPt(e) {
+      const r = canvas.getBoundingClientRect();
+      const p = e.touches ? e.touches[0] : e;
+      return { x: p.clientX - r.left, y: p.clientY - r.top };
+    }
+
+    function clearTimers() {
+      clearTimeout(autoTimer); cancelAnimationFrame(barRaf); autoBar.style.width = "0%";
+    }
+
+    function startAutoCheck() {
+      clearTimers();
+      const delay = 1100;
+      const t0 = performance.now();
+      const tick = (now) => {
+        const pct = Math.min(100, ((now - t0) / delay) * 100);
+        autoBar.style.width = pct + "%";
+        if (pct < 100) barRaf = requestAnimationFrame(tick);
+      };
+      barRaf = requestAnimationFrame(tick);
+      autoTimer = setTimeout(verifyHandwriting, delay);
+    }
+
+    function segmentStrokesIntoDigits() {
+      const valid = strokes.filter(s => s.length > 1);
+      if (!valid.length) return [];
+      const boxes = valid.map((s, idx) => {
+        const xs = s.map(p => p.x), ys = s.map(p => p.y);
+        return { idx, minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys), strokes: [s] };
+      }).sort((a, b) => a.minX - b.minX);
+
+      // Merge overlapping/close horizontal strokes (e.g. parts of 4, 5, 7)
+      const groups = [];
+      for (const b of boxes) {
+        const last = groups[groups.length - 1];
+        if (!last) { groups.push({ ...b, strokes: [...b.strokes] }); continue; }
+        const overlapX = Math.min(last.maxX, b.maxX) - Math.max(last.minX, b.minX);
+        const lastW = Math.max(1, last.maxX - last.minX);
+        if (overlapX > lastW * 0.25 || (b.minX - last.maxX) < 14) {
+          last.minX = Math.min(last.minX, b.minX);
+          last.maxX = Math.max(last.maxX, b.maxX);
+          last.minY = Math.min(last.minY, b.minY);
+          last.maxY = Math.max(last.maxY, b.maxY);
+          last.strokes.push(...b.strokes);
+        } else {
+          groups.push({ ...b, strokes: [...b.strokes] });
+        }
+      }
+      return groups;
+    }
+
+    function rasterizeGroup(group) {
+      const w = Math.max(12, group.maxX - group.minX);
+      const h = Math.max(12, group.maxY - group.minY);
+      const pad = Math.max(w, h) * 0.18;
+      const side = Math.max(w, h) + pad * 2;
+      const cx = (group.minX + group.maxX) / 2;
+      const cy = (group.minY + group.maxY) / 2;
+
+      const off = document.createElement("canvas");
+      off.width = 16; off.height = 16;
+      const octx = off.getContext("2d");
+      octx.fillStyle = "#000"; octx.fillRect(0, 0, 16, 16);
+      octx.strokeStyle = "#fff"; octx.lineWidth = 2.1; octx.lineCap = "round"; octx.lineJoin = "round";
+
+      for (const s of group.strokes) {
+        octx.beginPath();
+        s.forEach((p, i) => {
+          const x = ((p.x - cx) / side + 0.5) * 16;
+          const y = ((p.y - cy) / side + 0.5) * 16;
+          if (i === 0) octx.moveTo(x, y); else octx.lineTo(x, y);
+        });
+        octx.stroke();
+      }
+      const data = octx.getImageData(0, 0, 16, 16).data;
+      const vec = new Float32Array(256);
+      for (let i = 0; i < 256; i++) vec[i] = data[i * 4] / 255;
+      return vec;
+    }
+
+    function matchDigit(vec) {
+      let bestD = "?", bestScore = -1;
+      for (let d = 0; d <= 9; d++) {
+        for (const tmpl of templates[d]) {
+          let dot = 0, n1 = 0, n2 = 0;
+          for (let i = 0; i < 256; i++) {
+            dot += vec[i] * tmpl[i];
+            n1 += vec[i] * vec[i];
+            n2 += tmpl[i] * tmpl[i];
+          }
+          const sim = dot / (Math.sqrt(n1 * n2) || 1);
+          if (sim > bestScore) { bestScore = sim; bestD = String(d); }
+        }
+      }
+      return { digit: bestD, score: bestScore };
+    }
+
+    function verifyHandwriting() {
+      const groups = segmentStrokesIntoDigits();
+      const status = document.getElementById("statusMsg");
+      if (!groups.length) {
+        status.className = "status warn";
+        status.textContent = "تعذر قراءة الخط: اكتب رقمًا واضحًا أو استخدم لوحة الأرقام بالأسفل";
+        return;
+      }
+      const results = groups.map(g => matchDigit(rasterizeGroup(g)));
+      const guessStr = results.map(r => r.digit).join("");
+      const avgScore = results.reduce((a, b) => a + b.score, 0) / results.length;
+      document.getElementById("guessLabel").textContent = `القراءة: ${guessStr} (${Math.round(avgScore * 100)}%)`;
+
+      const guessNum = Number(guessStr);
+      const sec = (netSolveMs / 1000).toFixed(2);
+      if (guessNum === currentAns) {
+        streak++;
+        document.getElementById("streak").textContent = "السلسلة: " + streak;
+        status.className = "status ok";
+        status.textContent = `ممتاز! الإجابة ${currentAns} صحيحة — الزمن الصافي: ${sec}s`;
+      } else {
+        status.className = "status bad";
+        status.textContent = `قُرئ (${guessStr}) والمطلوب (${currentAns}) — صحّح بالكتابة أو من لوحة الأرقام`;
+      }
+    }
+
+    function submitTyped(val) {
+      const num = Number(val);
+      const status = document.getElementById("statusMsg");
+      if (num === currentAns) {
+        streak++;
+        document.getElementById("streak").textContent = "السلسلة: " + streak;
+        status.className = "status ok";
+        status.textContent = `ممتاز! الإجابة ${currentAns} صحيحة (إدخال سريع)`;
+      } else {
+        status.className = "status bad";
+        status.textContent = `غير مطابق (${val}) — حاول مرة أخرى`;
+      }
+    }
+
+    function generateProblem() {
+      clearTimers();
+      strokes = []; typedDigits = ""; redraw();
+      document.getElementById("typedLabel").textContent = "الإدخال: -";
+      document.getElementById("guessLabel").textContent = "القراءة: -";
+      const a = Math.floor(Math.random() * 40) + 12;
+      currentAns = a * 11;
+      document.getElementById("problemText").textContent = `${a} × 11`;
+      statusMsg.className = "status";
+      statusMsg.textContent = "اكتب الناتج بالقلم — التحقق التلقائي بعد 1.1 ثانية من رفع القلم";
+      problemStart = performance.now();
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      clearTimers();
+      drawing = true;
+      currentStroke = [getPt(e)];
+      strokes.push(currentStroke);
+      redraw();
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!drawing) return;
+      currentStroke.push(getPt(e));
+      redraw();
+    });
+    window.addEventListener("pointerup", () => {
+      if (!drawing) return;
+      drawing = false;
+      lastLiftTime = performance.now();
+      netSolveMs = Math.max(0, lastLiftTime - problemStart);
+      document.getElementById("netTime").textContent = "الزمن الصافي: " + (netSolveMs / 1000).toFixed(2) + "s";
+      if (strokes.length) startAutoCheck();
+    });
+
+    // Quick fallback keypad
+    const kp = document.getElementById("keypad");
+    ["1","2","3","4","5","6","7","8","9","0","⌫","تحقق"].forEach(k => {
+      const btn = document.createElement("button");
+      btn.textContent = k;
+      btn.onclick = () => {
+        if (k === "⌫") typedDigits = typedDigits.slice(0, -1);
+        else if (k === "تحقق") { if (typedDigits) submitTyped(typedDigits); return; }
+        else typedDigits += k;
+        document.getElementById("typedLabel").textContent = "الإدخال: " + (typedDigits || "-");
+      };
+      kp.appendChild(btn);
+    });
+
+    document.getElementById("undoBtn").onclick = () => {
+      clearTimers(); strokes.pop(); redraw();
+      if (strokes.length) startAutoCheck();
+    };
+    document.getElementById("clearBtn").onclick = () => {
+      clearTimers(); strokes = []; typedDigits = ""; redraw();
+      document.getElementById("typedLabel").textContent = "الإدخال: -";
+      document.getElementById("guessLabel").textContent = "القراءة: -";
+    };
+    document.getElementById("hintBtn").onclick = () => {
+      const s = String(currentAns);
+      statusMsg.className = "status warn";
+      statusMsg.textContent = `تلميح: يبدأ بـ ${s[0]} وينتهي بـ ${s[s.length - 1]}`;
+    };
+    document.getElementById("nextBtn").onclick = generateProblem;
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+    generateProblem();
+  </script>
+</body>
+</html>
